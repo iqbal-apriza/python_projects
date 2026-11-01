@@ -172,8 +172,8 @@ def main():
 
             dt = now - prev_time
             if dt >= 0.01666:
-                audio_l = ALPHA * audio_l + (1 - ALPHA) * max_l
-                audio_r = ALPHA * audio_r + (1 - ALPHA) * max_r
+                audio_l = max_l
+                audio_r = max_r
 
                 if audio_l < lower_val:
                     audio_l = lower_val
