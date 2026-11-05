@@ -3,9 +3,12 @@ import numpy as np
 import time
 import argparse
 
-SOURCE          = "alsa_output.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.analog-stereo.monitor"
-BUFFER_SIZE     = 2048
-FRAME_SIZE      = 4
+import sounddevice as sd
+import threading
+
+import sys
+import pyqtgraph as pg
+from pyqtgraph.Qt import QtCore, QtWidgets
 
 ALPHA           = 0.0
 MAX_BAR         = 70
@@ -75,7 +78,6 @@ def render_terminal(val_l, val_r, mode):
 
     print(
         f"{CURSOR_HOME}"
-        f"Sound Device\t: {SOURCE}\n"
         f"Audio L\t\t: {sl}{vl:5.2f} {unit}{CLEAR_LINE}\n"
         f"Audio R\t\t: {sr}{vr:5.2f} {unit}{CLEAR_LINE}\n\n"
         f"L: {BAR_PLACE}{peak_l}\r"
@@ -85,136 +87,122 @@ def render_terminal(val_l, val_r, mode):
     )
 
 
-def classic_vu_filter(input, prev, dt):
-    attack = 0.0651
-    release = 0.3
+class AudioStream:
+    def __init__(self, device=None):
+        self.device = device
+        self.max_l = 0
+        self.max_r = 0
 
-    tau = attack if input > prev else release
-    alpha = 1.0 - np.exp(-dt / tau)
-    return prev + alpha * (input - prev)
+        self.buff = None
+
+        self.lock = threading.Lock()
+
+
+    def start(self):
+        self.stream = sd.InputStream(
+            samplerate=44100,
+            channels=2,
+            dtype='float32',
+            blocksize=512,
+            callback=self.audio_callback
+        )
+
+        self.stream.start()
+
+
+    def stop(self):
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+
+
+    def audio_callback(self, indata, frames, time, status):
+        if status:
+            self.status = status
+
+        peaks = np.max(np.abs(indata), axis=0)
+
+        with self.lock:
+            self.max_l = max(self.max_l, peaks[0])
+            self.max_r = max(self.max_r, peaks[1])
+
+            self.buff = indata
+
+
+    def get_max(self):
+        temp_l = temp_r = None
+
+        with self.lock:
+            temp_l = self.max_l
+            temp_r = self.max_r
+
+            self.max_l = 0
+            self.max_r = 0
+
+        return temp_l, temp_r
+
+
+    def get_buffer(self):
+        temp = None
+        with self.lock:
+            temp = self.buff
+
+        return temp
+
+
+class VUFilter:
+    def __init__(self, attack, release):
+        self.attack = attack
+        self.release = release
+
+        self.prev_val = 0
+        self.prev_t = time.time()
+
+
+    def update(self, val):
+        now = time.time()
+        dt = now - self.prev_t
+        self.prev_t = now
+
+        tau = self.attack if val > self.prev_val else self.release
+        alpha = 1.0 - np.exp(-dt / tau)
+
+        out = self.prev_val + alpha * (val - self.prev_val)
+        self.prev_val = out
+
+        return out
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Python program for capturing system audio and show it in VU")
-    ap.add_argument("-m", type=str, default="decibel", help="Measuring mode. Available mode 'linear' and 'decibel'")
-    ap.add_argument("--old-vu", action="store_true", help="Simulate classic analog vu meter pointer movement")
-
-    args = ap.parse_args()
-    measure_mode = args.m
-
-    audio_l = 0.0
-    audio_r = 0.0
-
-    max_l = 0.0
-    max_r = 0.0
-
-    prev_filt_l = prev_filt_r = -60
-
-    cmd = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel", "error",
-
-        "-f", "pulse",
-        "-sample_rate", "44100",
-        "-channels", "2",
-        "-fragment_size", "1764",
-        "-i", SOURCE,
-
-        "-f", "s16le",
-        "-ar", "44100",
-        "-ac", "2",
-        "pipe:1",
-    ]
-
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        bufsize=0
-    )
-
-    remainder = b""
-    prev_time = time.time()
-
-    lower_val = 10 ** (CUTOFF_DB / 20)
-
-    print(CLEAR_SCREEN)
-
+    audio = AudioStream()
+    stop_event = threading.Event()
+    
     try:
-        while True:
-            now = time.time()
+        audio.start()
+        print(CLEAR_SCREEN)
 
-            raw = process.stdout.read(BUFFER_SIZE)
+        while not stop_event.wait(0.033):
+            max_l, max_r = audio.get_max()
+            
+            if max_l < 0.001:
+                max_l = 0.001
 
-            if not raw:
-                break
+            if max_r < 0.001:
+                max_r = 0.001
 
-            data = remainder + raw
-            usable_size = len(data) - (len(data) % FRAME_SIZE)
-            usable = data[:usable_size]
+            db_l = 20 * np.log10(max_l)
+            db_r = 20 * np.log10(max_r)
 
-            remainder = data[usable_size:]
-
-            samples = np.frombuffer(usable, dtype=np.int16)
-            samples = samples.reshape(-1, 2)
-
-            left = samples[:, 0] / 32767
-            right = samples[:, 1] / 32767
-
-            max_l_now = max(np.abs(left))
-            max_r_now = max(np.abs(right))
-
-            if max_l_now > max_l:
-                max_l = max_l_now
-
-            if max_r_now > max_r:
-                max_r = max_r_now
-
-            dt = now - prev_time
-            if dt >= 0.01666:
-                audio_l = max_l
-                audio_r = max_r
-
-                if audio_l < lower_val:
-                    audio_l = lower_val
-
-                if audio_r < lower_val:
-                    audio_r = lower_val
-
-                if measure_mode == "linear":
-                    if args.old_vu:
-                        audio_l = classic_vu_filter(audio_l, prev_filt_l, dt)
-                        audio_r = classic_vu_filter(audio_r, prev_filt_r, dt)
-
-                        prev_filt_l = audio_l
-                        prev_filt_r = audio_r
-
-                    term_l = audio_l
-                    term_r = audio_r
-
-                if measure_mode == "decibel":
-                    term_l = 20 * np.log10(audio_l)
-                    term_r = 20 * np.log10(audio_r)
-
-                    if args.old_vu:
-                        term_l = classic_vu_filter(term_l, prev_filt_l, dt)
-                        term_r = classic_vu_filter(term_r, prev_filt_r, dt)
-
-                        prev_filt_l = term_l
-                        prev_filt_r = term_r
-                
-                render_terminal(term_l, term_r, measure_mode)
-
-                prev_time = now
-                max_l = 0.0
-                max_r = 0.0
+            render_terminal(db_l, db_r, "decibel")
 
     except KeyboardInterrupt:
-        print("\n\n\nStopping...")
+        print("\nRecording Stopped")
 
     finally:
-        process.terminate()
-        process.wait()
+        stop_event.set()
+        audio.stop()
+
 
 if __name__ == "__main__":
     main()
