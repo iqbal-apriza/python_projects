@@ -8,11 +8,9 @@ import threading
 import numpy as np
 import time
 
-prev_l = prev_r = 0
-max_ms = 0
 
 def get_db(val, floor):
-    return 20 * np.log10(max(val, floor))
+    return 20 * np.log10(np.maximum(val, floor))
 
 
 def get_freq(sample, fs, window, cg, n_fft=2048):
@@ -28,6 +26,18 @@ def get_freq(sample, fs, window, cg, n_fft=2048):
     freq = np.fft.rfftfreq(n_fft, d=1/fs)
 
     return freq, magnitude
+
+
+def get_fft(sample, fs, window, cg, n_fft=2048):
+    N = len(sample)
+
+    sample_windowed = sample * window
+    jw = np.fft.rfft(sample_windowed, n=n_fft)
+
+    magnitude = np.abs(jw) / (N * cg)
+    magnitude[1:-1] *= 2
+
+    return magnitude
 
 
 def get_pink_compensated_db(freq, magnitude, ref_freq=1000, floor=-60):
@@ -50,6 +60,19 @@ def get_pink_compensated_db(freq, magnitude, ref_freq=1000, floor=-60):
     compensated_db = np.maximum(compensated_db, floor)
 
     return compensated_db
+
+
+def get_pink_compensated(freq, ref_freq=1000):
+    compensation = np.zeros_like(freq)
+    valid = freq > 0
+    compensation[valid] = 10 * np.log10(freq[valid] / ref_freq)
+
+    return compensation
+
+
+def compensate_pink(magnitude_db, compensation_coeff, floor=-60):
+    compensated = magnitude_db + compensation_coeff
+    return np.maximum(compensated, floor)
 
 
 def mapping(x, in_min, in_max, out_min, out_max):
@@ -75,13 +98,166 @@ def generate_minor_ticks(major_ticks, divisions=10):
     return minor_ticks
 
 
+class CircularBuffer:
+    def __init__(self, size):
+        if size <= 0:
+            raise ValueError("Buffer size must be positive")
+
+        self.size = size
+        self.buffer = np.empty(size, dtype=np.float32)
+
+        self.start = 0
+        self.count = 0
+
+        self.output = np.empty(size, dtype=np.float32)
+
+
+    def append(self, items):
+        items = np.asarray(items, dtype=np.float32)
+
+        if items.ndim != 1:
+            raise ValueError("Input must be a 1D array")
+
+        n = items.size
+
+        if n == 0:
+            return
+
+        if n >= self.size:
+            np.copyto(self.buffer, items[-self.size:])
+            self.start = 0
+            self.count = self.size
+
+            return
+
+        write_idx = (self.start + self.count) % self.size
+        first = min(n, self.size - write_idx)
+        np.copyto(self.buffer[write_idx:write_idx + first], items[:first])
+
+        remaining = n - first
+
+        if remaining > 0:
+            np.copyto(self.buffer[:remaining], items[first:])
+
+        overflow = max(0, self.count + n - self.size)
+
+        self.start = (self.start + overflow) % self.size
+        self.count = min(self.size, self.count + n)
+
+
+    def read_into(self, out=None):
+        if out is None:
+            out = self.output
+
+        else:
+            if out.dtype != np.float32:
+                raise TypeError("Output must have dtype float32")
+
+            if out.ndim != 1 or out.size < self.count:
+                raise ValueError("Output array is too small")
+
+        n = self.count
+        if n == 0:
+            return out[:0]
+
+        first = min(n, self.size - self.start)
+        np.copyto(out[:first], self.buffer[self.start:self.start + first])
+
+        remaining = n - first
+        if remaining > 0:
+            np.copyto(out[first:n], self.buffer[:remaining])
+
+        return out[:n]
+
+
+    def get(self):
+        self.output.fill(0)
+
+        if self.count == 0:
+            return self.output
+
+        data = self.read_into(
+            np.empty(self.count, dtype=np.float32)
+        )
+
+        self.output[-self.count:] = data
+
+        return self.output
+
+
+    def get_last(self, n):
+        if n < 0 or n > self.size:
+            raise ValueError("n must be between 0 and buffer size")
+
+        out = np.zeros(n, dtype=np.float32)
+
+        if n == 0 or self.count == 0:
+            return out
+
+        available = min(n, self.count)
+
+        offset = n - available
+
+        start_idx = (
+            self.start + self.count - available
+        ) % self.size
+
+        first = min(available, self.size - start_idx)
+
+        np.copyto(
+            out[offset:offset + first],
+            self.buffer[start_idx:start_idx + first]
+        )
+
+        remaining = available - first
+
+        if remaining > 0:
+            np.copyto(
+                out[offset + first:],
+                self.buffer[:remaining]
+            )
+
+        return out
+
+
+    def get_first(self, n):
+        if n < 0 or n > self.size:
+            raise ValueError("n must be between 0 and buffer size")
+
+        out = np.zeros(n, dtype=np.float32)
+
+        if n == 0 or self.count == 0:
+            return out
+
+        available = min(n, self.count)
+
+        first = min(available, self.size - self.start)
+
+        np.copyto(
+            out[:first],
+            self.buffer[self.start:self.start + first]
+        )
+
+        remaining = available - first
+
+        if remaining > 0:
+            np.copyto(
+                out[first:available],
+                self.buffer[:remaining]
+            )
+
+        return out
+
+
 class AudioStream:
-    def __init__(self, device=None):
+    def __init__(self, device=None, n_buff=4096):
         self.device = device
         self.max_l = 0
         self.max_r = 0
 
-        self.buff = None
+        # self.buff = None
+        self.buff_l = CircularBuffer(n_buff)
+        self.buff_r = CircularBuffer(n_buff)
 
         self.lock = threading.Lock()
 
@@ -115,7 +291,9 @@ class AudioStream:
             self.max_l = max(self.max_l, peaks[0])
             self.max_r = max(self.max_r, peaks[1])
 
-            self.buff = indata
+            # self.buff = indata
+            self.buff_l.append(indata[:, 0])
+            self.buff_r.append(indata[:, 1])
 
 
     def get_max(self):
@@ -132,11 +310,12 @@ class AudioStream:
 
 
     def get_buffer(self):
-        temp = None
+        temp_l = temp_r = None
         with self.lock:
-            temp = self.buff
+            temp_l = self.buff_l.get()
+            temp_r = self.buff_r.get()
 
-        return temp
+        return temp_l, temp_r
 
 
 class MeterScale(QtWidgets.QWidget):
@@ -147,8 +326,8 @@ class MeterScale(QtWidgets.QWidget):
 
         self.setFixedHeight(25)
 
-    def paintEvent(self, event):
 
+    def paintEvent(self, event):
         painter = QtGui.QPainter(self)
 
         painter.setRenderHint(
@@ -185,7 +364,6 @@ class MeterScale(QtWidgets.QWidget):
 
 
 class AudioLevelBar(QtWidgets.QProgressBar):
-
     def __init__(self, parent=None):
         super().__init__(parent)
 
@@ -206,8 +384,8 @@ class AudioLevelBar(QtWidgets.QProgressBar):
             }
         """)
 
-    def paintEvent(self, event):
 
+    def paintEvent(self, event):
         painter = QtGui.QPainter(self)
 
         painter.setRenderHint(
@@ -278,10 +456,7 @@ class AudioLevelBar(QtWidgets.QProgressBar):
 class AudioMonitor:
     def __init__(self):
 
-        # ==========================
-        # Main Window
-        # ==========================
-
+        # ----- Main Window -----
         self.app = QtWidgets.QApplication(sys.argv)
 
         self.win = QtWidgets.QMainWindow()
@@ -296,10 +471,7 @@ class AudioMonitor:
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(8)
 
-        # ==========================
-        # Header
-        # ==========================
-
+        # ----- Header -----
         header = QtWidgets.QLabel("AUDIO MONITOR")
 
         header.setStyleSheet("""
@@ -310,20 +482,14 @@ class AudioMonitor:
 
         main_layout.addWidget(header)
 
-        # ==========================
-        # Graphics Layout
-        # ==========================
-
+        # ----- Graphics Layout -----
         self.graphics = pg.GraphicsLayoutWidget()
 
         self.graphics.setBackground("#17232c")
 
         main_layout.addWidget(self.graphics, stretch=1)
 
-        # ==========================
-        # Waveform Left
-        # ==========================
-
+        # ----- Waveform Left -----
         self.plot_l = self.graphics.addPlot(
             row=0,
             col=0,
@@ -340,10 +506,7 @@ class AudioMonitor:
         )
 
 
-        # ==========================
-        # Waveform Right
-        # ==========================
-
+        # ----- Waveform Right -----
         self.plot_r = self.graphics.addPlot(
             row=0,
             col=1,
@@ -360,10 +523,7 @@ class AudioMonitor:
         )
 
 
-        # ==========================
-        # Frequency Spectrum
-        # ==========================
-
+        # ----- Frequency Spectrum -----
         major_tick = [
             (np.log10(20), "20"),
             (np.log10(50), "50"),
@@ -414,12 +574,8 @@ class AudioMonitor:
             pen=pg.mkPen("#facc15", width=1.5)
         )
 
-        # ==========================
-        # Level Meter
-        # ==========================
-
+        # ----- Level Meter -----
         level_container = QtWidgets.QWidget()
-
         level_layout = QtWidgets.QHBoxLayout(level_container)
 
         level_layout.setContentsMargins(5, 10, 5, 5)
@@ -458,9 +614,7 @@ class AudioMonitor:
 
     def create_level_meter(self, name, color):
         widget = QtWidgets.QWidget()
-
         layout = QtWidgets.QVBoxLayout(widget)
-
         label = QtWidgets.QLabel(name)
 
         value = QtWidgets.QLabel("dBFS")
@@ -513,9 +667,9 @@ class AudioMonitor:
         return self.app.exec()
 
 
-    def update_waveform(self, audio_l, audio_r):
-        self.curve_l.setData(audio_l)
-        self.curve_r.setData(audio_r)
+    def update_waveform(self, tm, audio_l, audio_r):
+        self.curve_l.setData(tm, audio_l)
+        self.curve_r.setData(tm, audio_r)
 
 
     def update_spectrum(self, freq_l, audio_l, freq_r, audio_r):
@@ -541,18 +695,24 @@ def main():
     pg.setConfigOptions(antialias=False)
 
     fs = 44100
-    n = 2048
+    n_fft = 4096
+    n_wave = 1024
 
-    audio = AudioStream()
+    t_wave = np.arange(n_wave) / fs
+    freq = np.fft.rfftfreq(n=n_fft, d=1/fs)
+
+    pink_compensated = get_pink_compensated(freq)
+
+    audio = AudioStream(n_buff=n_fft)
     monitor = AudioMonitor()
 
-    audio.start(n)
+    audio.start()
 
     WINDOWS = {
-        'rectangular': np.ones(n),
-        'hann': np.hanning(n),
-        'hamming': np.hamming(n),
-        'blackman': np.blackman(n)
+        'rectangular': np.ones(n_fft),
+        'hann': np.hanning(n_fft),
+        'hamming': np.hamming(n_fft),
+        'blackman': np.blackman(n_fft)
     }
 
     # Precalculate coherent gain
@@ -562,41 +722,30 @@ def main():
     }
 
     def update_plot():
-        global prev_l, prev_r, max_ms
-
-        win = WINDOWS['blackman']
-        cg = WINDOW_GAINS['blackman']
-
-        max_l, max_r = audio.get_max()
-
-        if max_l == 0 and prev_l != 0:
-            max_l = prev_l
-            prev_l = 0
-        else:
-            prev_l = max_l
-
-        if max_r == 0 and prev_r != 0:
-            max_r = prev_r
-            prev_r = 0
-        else:
-            prev_r = max_r
-
-        monitor.update_bar(max_l, max_r)
-
         audio_buff = audio.get_buffer()
 
-        if audio_buff is not None:
-            left = audio_buff[:, 0]
-            right = audio_buff[:, 1]
+        if audio_buff is None:
+            return
 
-            freq_l, mag_l = get_freq(left, fs, win, cg, n_fft=4096)
-            freq_r, mag_r = get_freq(right, fs, win, cg, n_fft=4096)
+        win = WINDOWS['rectangular']
+        cg = WINDOW_GAINS['rectangular']
 
-            mag_l = get_pink_compensated_db(freq_l, mag_l, floor=-100)
-            mag_r = get_pink_compensated_db(freq_r, mag_r, floor=-100)
+        left = audio_buff[0]
+        right = audio_buff[1]
+        max_l, max_r = audio.get_max()
 
-            monitor.update_waveform(left, right)
-            monitor.update_spectrum(freq_l, mag_l, freq_r, mag_r)
+        mag_l = get_fft(left, fs, win, cg, n_fft=n_fft)
+        mag_r = get_fft(right, fs, win, cg, n_fft=n_fft)
+
+        mag_l = get_db(mag_l, 1e-10)
+        mag_r = get_db(mag_r, 1e-10)
+
+        mag_l = compensate_pink(mag_l, pink_compensated, floor=-100)
+        mag_r = compensate_pink(mag_r, pink_compensated, floor=-100)
+
+        monitor.update_waveform(t_wave, left[-n_wave:], right[-n_wave:])
+        monitor.update_spectrum(freq, mag_l, freq, mag_r)
+        monitor.update_bar(max_l, max_r)
         
 
     timer = QtCore.QTimer()
