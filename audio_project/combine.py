@@ -484,8 +484,10 @@ class AudioMonitor:
 
         # ----- Graphics Layout -----
         self.graphics = pg.GraphicsLayoutWidget()
-
         self.graphics.setBackground("#17232c")
+        self.graphics.setViewportUpdateMode(
+            QtWidgets.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate
+        )
 
         main_layout.addWidget(self.graphics, stretch=1)
 
@@ -498,11 +500,14 @@ class AudioMonitor:
 
         self.plot_l.setLabel("left", "Amplitude")
         self.plot_l.setLabel("bottom", "Time", units="s")
+        self.plot_l.setXRange(0, 0.02, padding=0)
         self.plot_l.setYRange(-1, 1)
         self.plot_l.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_l.setMouseEnabled(x=False, y=False)
 
         self.curve_l = self.plot_l.plot(
-            pen=pg.mkPen("#22d3ee", width=1.5)
+            pen=pg.mkPen("#22d3ee", width=1),
+            clipToView=True
         )
 
 
@@ -515,24 +520,32 @@ class AudioMonitor:
 
         self.plot_r.setLabel("left", "Amplitude")
         self.plot_r.setLabel("bottom", "Time", units="s")
+        self.plot_r.setXRange(0, 0.02, padding=0)
         self.plot_r.setYRange(-1, 1)
         self.plot_r.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_r.setMouseEnabled(x=False, y=False)
+
 
         self.curve_r = self.plot_r.plot(
-            pen=pg.mkPen("#facc15", width=1.5)
+            pen=pg.mkPen("#facc15", width=1),
+            clipToView=True
         )
 
 
         # ----- Frequency Spectrum -----
         major_tick = [
             (np.log10(20), "20"),
+            (np.log10(30), "30"),
             (np.log10(50), "50"),
             (np.log10(100), "100"),
+            (np.log10(200), "200"),
             (np.log10(300), "300"),
             (np.log10(500), "500"),
             (np.log10(1000), "1k"),
+            (np.log10(2000), "2k"),
             (np.log10(3000), "3k"),
             (np.log10(5000), "5k"),
+            (np.log10(7000), "7k"),
             (np.log10(10000), "10k"),
             (np.log10(16000), "16k"),
             (np.log10(20000), "20k")
@@ -540,38 +553,51 @@ class AudioMonitor:
     
         minor_tick = generate_minor_ticks(major_tick)
 
-        self.plot_s = self.graphics.addPlot(
+        self.plot_sl = self.graphics.addPlot(
             row=1,
             col=0,
-            colspan=2,
-            title="Frequency Spectrum"
+            title="Frequency - Left"
         )
 
-        self.plot_s.setLabel("left", "Magnitude", units="dBFS")
-        self.plot_s.setLabel("bottom", "Frequency", units="Hz")
-
-        self.plot_s.setLogMode(x=True, y=False)
-
-        self.plot_s.setXRange(np.log10(20), np.log10(20000), padding=0)
-        self.plot_s.setYRange(-100, 0)
-
-        self.plot_s.showGrid(
-            x=True,
-            y=True,
-            alpha=0.25
-        )
-
-        self.plot_s.setMouseEnabled(x=False, y=False)
-
-        x_axis = self.plot_s.getAxis("bottom")
+        self.plot_sl.setLabel("left", "Magnitude", units="dBFS")
+        self.plot_sl.setLabel("bottom", "Frequency", units="Hz")
+        self.plot_sl.setLogMode(x=True, y=False)
+        self.plot_sl.setXRange(np.log10(20), np.log10(20000), padding=0)
+        self.plot_sl.setYRange(-100, 0)
+        self.plot_sl.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_sl.setMouseEnabled(x=False, y=False)
+        
+        x_axis = self.plot_sl.getAxis("bottom")
         x_axis.setTicks([major_tick, minor_tick])
 
-        self.curve_sl = self.plot_s.plot(
-            pen=pg.mkPen("#22d3ee", width=1.5)
+        self.curve_sl = self.plot_sl.plot(
+            pen=pg.mkPen("#22d3ee", width=1),
+            clipToView=True,
+            skipFiniteCheck=True,
+            fillLevel=-100
         )
 
-        self.curve_sr = self.plot_s.plot(
-            pen=pg.mkPen("#facc15", width=1.5)
+        self.plot_sr = self.graphics.addPlot(
+            row=1,
+            col=1,
+            title="Frequency - Right"
+        )
+
+        self.plot_sr.setLabel("left", "Magnitude", units="dBFS")
+        self.plot_sr.setLabel("bottom", "Frequency", units="Hz")
+        self.plot_sr.setLogMode(x=True, y=False)
+        self.plot_sr.setXRange(np.log10(20), np.log10(20000), padding=0)
+        self.plot_sr.setYRange(-100, 0)
+        self.plot_sr.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_sr.setMouseEnabled(x=False, y=False)
+        
+        x_axis = self.plot_sr.getAxis("bottom")
+        x_axis.setTicks([major_tick, minor_tick])
+
+        self.curve_sr = self.plot_sr.plot(
+            pen=pg.mkPen("#facc15", width=1),
+            clipToView=True,
+            skipFiniteCheck=True
         )
 
         # ----- Level Meter -----
@@ -668,8 +694,8 @@ class AudioMonitor:
 
 
     def update_waveform(self, tm, audio_l, audio_r):
-        self.curve_l.setData(tm, audio_l)
-        self.curve_r.setData(tm, audio_r)
+        self.curve_l.setData(tm, audio_l, skipFiniteCheck=True)
+        self.curve_r.setData(tm, audio_r, skipFiniteCheck=True)
 
 
     def update_spectrum(self, freq_l, audio_l, freq_r, audio_r):
@@ -696,7 +722,7 @@ def main():
 
     fs = 44100
     n_fft = 4096
-    n_wave = 1024
+    n_wave = 882
 
     t_wave = np.arange(n_wave) / fs
     freq = np.fft.rfftfreq(n=n_fft, d=1/fs)
@@ -743,7 +769,7 @@ def main():
         mag_l = compensate_pink(mag_l, pink_compensated, floor=-100)
         mag_r = compensate_pink(mag_r, pink_compensated, floor=-100)
 
-        monitor.update_waveform(t_wave, left[-n_wave:], right[-n_wave:])
+        monitor.update_waveform(t_wave, left[-n_wave:][::-1], right[-n_wave:][::-1])
         monitor.update_spectrum(freq, mag_l, freq, mag_r)
         monitor.update_bar(max_l, max_r)
         
