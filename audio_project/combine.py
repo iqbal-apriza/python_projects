@@ -8,6 +8,12 @@ import threading
 import numpy as np
 import time
 
+INT16_MIN       = -32768
+INT16_MAX       = 32767
+
+INT16_FLOOR     = 1 / np.abs(INT16_MIN)
+INT16_FLOOR_DB  = 20 * np.log10(INT16_FLOOR)
+
 
 def get_db(val, floor):
     return 20 * np.log10(np.maximum(val, floor))
@@ -319,13 +325,18 @@ class AudioStream:
 
 
 class MeterScale(QtWidgets.QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, min_db=-60, max_db=0, left_offset=25, parent=None):
         super().__init__(parent)
 
-        self.ticks = [-60, -54, -48, -42, -36, -30, -24, -18, -12, -6, 0]
+        self.ticks = [-90, -84, -78, -72, -66,
+                      -60, -54, -48, -42, -36,
+                      -30, -24, -18, -12, -6, 0]
+
+        self.min_db = min_db
+        self.max_db = max_db
+        self.left_offset = left_offset
 
         self.setFixedHeight(25)
-
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
@@ -334,12 +345,13 @@ class MeterScale(QtWidgets.QWidget):
             QtGui.QPainter.RenderHint.Antialiasing
         )
 
-        width = self.width()
+        width = self.width() - self.left_offset
 
         for db in self.ticks:
 
             # Convert dB to horizontal position
-            x = (db + 60) / 60 * width
+            # x = self.left_offset + (db + 60) / 60 * width
+            x = self.left_offset + ((db - self.min_db) / (self.max_db - self.min_db)) * width
 
             # Draw tick
             painter.setPen(QtGui.QPen(
@@ -354,8 +366,16 @@ class MeterScale(QtWidgets.QWidget):
             # Draw label
             painter.setPen(QtGui.QColor("#d1d5db"))
 
+            if db == self.max_db:
+                # Align text to the right
+                rect = QtCore.QRectF(x - 20, 7, 30, 15)
+
+            else:
+                # Centre alignment
+                rect = QtCore.QRectF(x - 15, 7, 30, 15)
+
             painter.drawText(
-                QtCore.QRectF(x - 15, 7, 30, 15),
+                rect,
                 QtCore.Qt.AlignmentFlag.AlignCenter,
                 str(db)
             )
@@ -500,7 +520,7 @@ class AudioMonitor:
 
         self.plot_l.setLabel("left", "Amplitude")
         self.plot_l.setLabel("bottom", "Time", units="s")
-        self.plot_l.setXRange(0, 0.02, padding=0)
+        self.plot_l.setXRange(0, 0.015, padding=0)
         self.plot_l.setYRange(-1, 1)
         self.plot_l.showGrid(x=True, y=True, alpha=0.25)
         self.plot_l.setMouseEnabled(x=False, y=False)
@@ -520,7 +540,7 @@ class AudioMonitor:
 
         self.plot_r.setLabel("left", "Amplitude")
         self.plot_r.setLabel("bottom", "Time", units="s")
-        self.plot_r.setXRange(0, 0.02, padding=0)
+        self.plot_r.setXRange(0, 0.015, padding=0)
         self.plot_r.setYRange(-1, 1)
         self.plot_r.showGrid(x=True, y=True, alpha=0.25)
         self.plot_r.setMouseEnabled(x=False, y=False)
@@ -602,25 +622,23 @@ class AudioMonitor:
 
         # ----- Level Meter -----
         level_container = QtWidgets.QWidget()
-        level_layout = QtWidgets.QHBoxLayout(level_container)
+        # level_layout = QtWidgets.QHBoxLayout(level_container)
+        level_layout = QtWidgets.QVBoxLayout(level_container)
 
         level_layout.setContentsMargins(5, 10, 5, 5)
-        level_layout.setSpacing(15)
+        level_layout.setSpacing(8)
 
         # Left Level
-        self.level_l, self.bar_l = self.create_level_meter(
-            "Left Channel",
-            "#22d3ee"
-        )
+        self.level_l, self.bar_l = self.create_level_meter("L")
 
         # Right Level
-        self.level_r, self.bar_r = self.create_level_meter(
-            "Right Channel",
-            "#facc15"
-        )
+        self.level_r, self.bar_r = self.create_level_meter("R")
+
+        scale = MeterScale(left_offset=25, min_db=INT16_FLOOR_DB)
 
         level_layout.addWidget(self.level_l)
         level_layout.addWidget(self.level_r)
+        level_layout.addWidget(scale)
 
         main_layout.addWidget(level_container)
 
@@ -638,21 +656,28 @@ class AudioMonitor:
         self.win.show()
 
 
-    def create_level_meter(self, name, color):
+    def create_level_meter(self, name, show_tick=False):
         widget = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(widget)
-        label = QtWidgets.QLabel(name)
+        layout = QtWidgets.QHBoxLayout(widget)
 
-        value = QtWidgets.QLabel("dBFS")
-        value.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        label = QtWidgets.QLabel(name)
+        label.setFixedWidth(15)
+        label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
         meter = QtWidgets.QProgressBar()
-        # meter = AudioLevelBar()
 
-        meter.setRange(0, 100)
-        meter.setValue(0)
+        meter.setRange(0, 1000)
+        meter.setValue(1000)
         meter.setTextVisible(False)
         meter.setFixedHeight(18)
+
+        meter.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed
+        )
 
         # Reverse direction
         meter.setInvertedAppearance(True)
@@ -679,12 +704,16 @@ class AudioMonitor:
         """)
 
         # Tick scale
-        scale = MeterScale()
-
         layout.addWidget(label)
-        layout.addWidget(meter)
-        layout.addWidget(scale)
-        layout.addWidget(value)
+        layout.addWidget(meter, 1)
+
+        if show_tick:
+            scale = MeterScale()
+            value = QtWidgets.QLabel("dBFS")
+            value.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+
+            layout.addWidget(scale)
+            layout.addWidget(value)
 
         return widget, meter
 
@@ -704,14 +733,17 @@ class AudioMonitor:
 
 
     def update_bar(self, peak_l, peak_r):
-        db_l = get_db(peak_l, 1e-3)
-        db_r = get_db(peak_r, 1e-3)
+        db_l = get_db(peak_l, INT16_FLOOR)
+        db_r = get_db(peak_r, INT16_FLOOR)
 
-        val_l = mapping(db_l, -60, 0, 100, 0)
-        val_r = mapping(db_r, -60, 0, 100, 0)
+        val_l = mapping(db_l, INT16_FLOOR_DB, 0, 1000, 0)
+        val_r = mapping(db_r, INT16_FLOOR_DB, 0, 1000, 0)
 
         val_l = int(round(val_l))
         val_r = int(round(val_r))
+
+        val_l = np.clip(val_l, 0, 1000)
+        val_r = np.clip(val_r, 0, 1000)
 
         self.bar_l.setValue(val_l)
         self.bar_r.setValue(val_r)
@@ -721,8 +753,8 @@ def main():
     pg.setConfigOptions(antialias=False)
 
     fs = 44100
-    n_fft = 4096
-    n_wave = 882
+    n_fft = 8192
+    n_wave = 662
 
     t_wave = np.arange(n_wave) / fs
     freq = np.fft.rfftfreq(n=n_fft, d=1/fs)
