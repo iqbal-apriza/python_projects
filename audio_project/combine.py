@@ -104,6 +104,139 @@ def generate_minor_ticks(major_ticks, divisions=10):
     return minor_ticks
 
 
+def get_mid_side(audio_l, audio_r):
+    if len(audio_l) != len(audio_r):
+        raise ValueError("Both audio must have same length")
+
+    mid = (audio_l + audio_r) / 2
+    side = (audio_l - audio_r) / 2
+
+    return mid, side
+
+
+class LogFrequencyBinner:
+    def __init__(
+        self,
+        sample_rate,
+        fft_size,
+        num_bars,
+        min_freq,
+        max_freq
+    ):
+        self.sample_rate = sample_rate
+        self.fft_size = fft_size
+        self.num_bars = num_bars
+        self.min_freq = min_freq
+        self.max_freq = max_freq
+
+        # Validate parameters
+        if not (0 < min_freq < max_freq <= sample_rate / 2):
+            raise ValueError("Invalid frequency range")
+
+        if num_bars <= 0:
+            raise ValueError("num_bars must be positive")
+
+        # FFT frequency bins
+        self.num_bins = fft_size // 2 + 1
+
+        self.frequencies = (
+            np.arange(self.num_bins) * sample_rate / fft_size
+        )
+
+        # Logarithmic frequency boundaries
+        self.edges = np.geomspace(
+            min_freq,
+            max_freq,
+            num_bars + 1
+        )
+
+        # Assign FFT bins to logarithmic bars
+        self.valid_bins = np.where(
+            (self.frequencies >= min_freq) &
+            (self.frequencies < max_freq)
+        )[0]
+
+        self.bar_indices = (
+            np.searchsorted(
+                self.edges,
+                self.frequencies[self.valid_bins],
+                side='right'
+            ) - 1
+        )
+
+        # Detect bars containing FFT bins
+        self.occupied = (
+            np.bincount(
+                self.bar_indices,
+                minlength=num_bars
+            ) > 0
+        )
+
+        # Precompute interpolation parameters for empty bars
+        self.centres = np.sqrt(
+            self.edges[:-1] * self.edges[1:]
+        )
+
+        self.right = np.searchsorted(
+            self.frequencies,
+            self.centres
+        )
+
+        self.right = np.clip(
+            self.right,
+            1,
+            self.num_bins - 1
+        )
+
+        self.left = self.right - 1
+
+        self.alpha = (
+            (self.centres - self.frequencies[self.left]) /
+            (
+                self.frequencies[self.right] -
+                self.frequencies[self.left]
+            )
+        )
+
+        # Reusable output buffer
+        self.result = np.empty(num_bars, dtype=np.float64)
+
+
+    def get_frequencies(self):
+        return self.centres.copy()
+
+
+    def process(self, fft_magnitude):
+        if len(fft_magnitude) != self.num_bins:
+            raise ValueError(
+                f"Expected {self.num_bins} FFT bins, "
+                f"got {len(fft_magnitude)}"
+            )
+
+        # Reset output values
+        self.result.fill(-np.inf)
+
+        # MAX aggregation
+        np.maximum.at(
+            self.result,
+            self.bar_indices,
+            fft_magnitude[self.valid_bins]
+        )
+
+        # Interpolate empty bars
+        empty = ~self.occupied
+
+        self.result[empty] = (
+            fft_magnitude[self.left[empty]] *
+            (1 - self.alpha[empty]) +
+
+            fft_magnitude[self.right[empty]] *
+            self.alpha[empty]
+        )
+
+        return self.result
+
+
 class CircularBuffer:
     def __init__(self, size):
         if size <= 0:
@@ -634,10 +767,18 @@ class AudioMonitor:
         # Right Level
         self.level_r, self.bar_r = self.create_level_meter("R")
 
+        # Mid Level
+        self.level_m, self.bar_m = self.create_level_meter("M")
+
+        # Side Level
+        self.level_s, self.bar_s = self.create_level_meter("S")
+
         scale = MeterScale(left_offset=25, min_db=INT16_FLOOR_DB)
 
         level_layout.addWidget(self.level_l)
         level_layout.addWidget(self.level_r)
+        level_layout.addWidget(self.level_m)
+        level_layout.addWidget(self.level_s)
         level_layout.addWidget(scale)
 
         main_layout.addWidget(level_container)
@@ -727,9 +868,12 @@ class AudioMonitor:
         self.curve_r.setData(tm, audio_r, skipFiniteCheck=True)
 
 
-    def update_spectrum(self, freq_l, audio_l, freq_r, audio_r):
-        self.curve_sl.setData(freq_l, audio_l)
-        self.curve_sr.setData(freq_r, audio_r)
+    def update_spectrum(self, freq, audio_l, audio_r):
+        # self.curve_sl.setData(freq_l, audio_l)
+        # self.curve_sr.setData(freq_r, audio_r)
+
+        self.curve_sl.setData(freq, audio_l)
+        self.curve_sr.setData(freq, audio_r)
 
 
     def update_bar(self, peak_l, peak_r):
@@ -749,6 +893,23 @@ class AudioMonitor:
         self.bar_r.setValue(val_r)
 
 
+    def update_mid_side(self, mid, side):
+        db_m = get_db(mid, INT16_FLOOR)
+        db_s = get_db(side, INT16_FLOOR)
+
+        val_m = mapping(db_m, INT16_FLOOR_DB, 0, 1000, 0)
+        val_s = mapping(db_s, INT16_FLOOR_DB, 0, 1000, 0)
+
+        val_m = int(round(val_m))
+        val_s = int(round(val_s))
+
+        val_m = np.clip(val_m, 0, 1000)
+        val_s = np.clip(val_s, 0, 1000)
+
+        self.bar_m.setValue(val_m)
+        self.bar_s.setValue(val_s)
+
+
 def main():
     pg.setConfigOptions(antialias=False)
 
@@ -763,6 +924,8 @@ def main():
 
     audio = AudioStream(n_buff=n_fft)
     monitor = AudioMonitor()
+    binner = LogFrequencyBinner(fs, n_fft, 128, 20, 20000)
+    f_plot = binner.get_frequencies()
 
     audio.start()
 
@@ -791,6 +954,10 @@ def main():
         left = audio_buff[0]
         right = audio_buff[1]
         max_l, max_r = audio.get_max()
+        mid, side = get_mid_side(left[-1024:], right[-1024:])
+
+        mid = np.max(mid)
+        side = np.max(side)
 
         mag_l = get_fft(left, fs, win, cg, n_fft=n_fft)
         mag_r = get_fft(right, fs, win, cg, n_fft=n_fft)
@@ -801,9 +968,13 @@ def main():
         mag_l = compensate_pink(mag_l, pink_compensated, floor=-100)
         mag_r = compensate_pink(mag_r, pink_compensated, floor=-100)
 
+        # spectrum_l = binner.process(mag_l).copy()
+        # spectrum_r = binner.process(mag_r).copy()
+
         monitor.update_waveform(t_wave, left[-n_wave:][::-1], right[-n_wave:][::-1])
-        monitor.update_spectrum(freq, mag_l, freq, mag_r)
+        monitor.update_spectrum(freq, mag_l, mag_r)
         monitor.update_bar(max_l, max_r)
+        monitor.update_mid_side(mid, side)
         
 
     timer = QtCore.QTimer()
