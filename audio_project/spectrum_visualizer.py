@@ -1,9 +1,17 @@
 import cv2
 import numpy as np
+import sys
+
+import argparse
 
 from processing import audio_lib as al
 from processing import fourier as ft
-from capture import linux_capture as cp
+
+if sys.platform == "win32":
+    from capture import windows_capture as cp
+
+elif sys.platform == "linux":
+    from capture import linux_capture as cp
 
 
 def fill_frame(spectrum, min_val, max_val, frame_buff, rows):
@@ -29,8 +37,14 @@ def fade_out(target, display, alpha=0.9):
 
 
 def main():
-    fs = 44100
-    n_fft = 4096
+    ap = argparse.ArgumentParser(description="Audio spectrum visualization")
+    ap.add_argument("--dev-idx", type=int, help="Device index to use")
+    ap.add_argument("--n-fft", type=int, default=4096, help="Buffer size for fft")
+
+    args = ap.parse_args()
+
+    n_fft = args.n_fft
+    dev = args.dev_idx
 
     height = 220
     width = 500
@@ -38,11 +52,14 @@ def main():
     gap = 10
     frame_h = (height - gap) // 2
 
+    audio = cp.AudioStream(device=dev, n_buff=n_fft)
+
+    fs = audio.sample_rate
+
     freq = np.fft.rfftfreq(n=n_fft, d=1/fs)
     pink_compensated = ft.get_pink_compensated(freq)
 
     window = ft.Window("rectangular", n_fft=n_fft)
-    audio = cp.AudioStream(n_buff=n_fft)
     binner = ft.LogFrequencyBinner(fs, n_fft, width, 20, 20000)
 
     cv2.namedWindow(
