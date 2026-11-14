@@ -1,0 +1,72 @@
+import sounddevice as sd
+import threading
+import numpy as np
+
+from processing import audio_lib as al
+
+
+class AudioStream:
+    def __init__(self, device=None, n_buff=4096):
+        self.device = device
+        self.max_l = 0
+        self.max_r = 0
+
+        self.buff_l = al.CircularBuffer(n_buff)
+        self.buff_r = al.CircularBuffer(n_buff)
+
+        self.lock = threading.Lock()
+
+
+    def start(self, buffsize=None):
+        self.stream = sd.InputStream(
+            samplerate=44100,
+            channels=2,
+            dtype='float32',
+            blocksize=buffsize,
+            callback=self.audio_callback
+        )
+
+        self.stream.start()
+
+
+    def stop(self):
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+
+
+    def audio_callback(self, indata, frames, time, status):
+        if status:
+            self.status = status
+
+        peaks = np.max(np.abs(indata), axis=0)
+
+        with self.lock:
+            self.max_l = max(self.max_l, peaks[0])
+            self.max_r = max(self.max_r, peaks[1])
+
+            self.buff_l.append(indata[:, 0])
+            self.buff_r.append(indata[:, 1])
+
+
+    def get_max(self):
+        temp_l = temp_r = None
+
+        with self.lock:
+            temp_l = self.max_l
+            temp_r = self.max_r
+
+            self.max_l = 0
+            self.max_r = 0
+
+        return temp_l, temp_r
+
+
+    def get_buffer(self):
+        temp_l = temp_r = None
+        with self.lock:
+            temp_l = self.buff_l.get()
+            temp_r = self.buff_r.get()
+
+        return temp_l, temp_r

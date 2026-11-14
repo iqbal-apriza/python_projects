@@ -2,87 +2,11 @@ import sys
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets, QtGui
 
-import sounddevice as sd
-import threading
-
 import numpy as np
-import time
 
-INT16_MIN       = -32768
-INT16_MAX       = 32767
-
-INT16_FLOOR     = 1 / np.abs(INT16_MIN)
-INT16_FLOOR_DB  = 20 * np.log10(INT16_FLOOR)
-
-
-def get_db(val, floor):
-    return 20 * np.log10(np.maximum(val, floor))
-
-
-def get_freq(sample, fs, window, cg, n_fft=2048):
-    N = len(sample)
-
-    sample_windowed = sample * window
-
-    jw = np.fft.rfft(sample_windowed, n=n_fft)
-
-    magnitude = np.abs(jw) / (N * cg)
-    magnitude[1:-1] *= 2
-
-    freq = np.fft.rfftfreq(n_fft, d=1/fs)
-
-    return freq, magnitude
-
-
-def get_fft(sample, fs, window, cg, n_fft=2048):
-    N = len(sample)
-
-    sample_windowed = sample * window
-    jw = np.fft.rfft(sample_windowed, n=n_fft)
-
-    magnitude = np.abs(jw) / (N * cg)
-    magnitude[1:-1] *= 2
-
-    return magnitude
-
-
-def get_pink_compensated_db(freq, magnitude, ref_freq=1000, floor=-60):
-    # Calculate magnitude in dB
-    magnitude_db = 20 * np.log10(np.maximum(magnitude, 1e-10))
-
-    # Calculate pink noise compensation
-    compensation = np.zeros_like(freq)
-
-    valid = freq > 0
-
-    compensation[valid] = 10 * np.log10(
-        freq[valid] / ref_freq
-    )
-
-    # Apply compensation
-    compensated_db = magnitude_db + compensation
-
-    # Apply floor after compensation
-    compensated_db = np.maximum(compensated_db, floor)
-
-    return compensated_db
-
-
-def get_pink_compensated(freq, ref_freq=1000):
-    compensation = np.zeros_like(freq)
-    valid = freq > 0
-    compensation[valid] = 10 * np.log10(freq[valid] / ref_freq)
-
-    return compensation
-
-
-def compensate_pink(magnitude_db, compensation_coeff, floor=-60):
-    compensated = magnitude_db + compensation_coeff
-    return np.maximum(compensated, floor)
-
-
-def mapping(x, in_min, in_max, out_min, out_max):
-    return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min
+from processing import audio_lib as al
+from processing import fourier as ft
+from capture import linux_capture as cp
 
 
 def generate_minor_ticks(major_ticks, divisions=10):
@@ -102,359 +26,6 @@ def generate_minor_ticks(major_ticks, divisions=10):
             minor_ticks.append((pos, ""))
 
     return minor_ticks
-
-
-def get_mid_side(audio_l, audio_r):
-    if len(audio_l) != len(audio_r):
-        raise ValueError("Both audio must have same length")
-
-    mid = (audio_l + audio_r) / 2
-    side = (audio_l - audio_r) / 2
-
-    return mid, side
-
-
-class LogFrequencyBinner:
-    def __init__(
-        self,
-        sample_rate,
-        fft_size,
-        num_bars,
-        min_freq,
-        max_freq
-    ):
-        self.sample_rate = sample_rate
-        self.fft_size = fft_size
-        self.num_bars = num_bars
-        self.min_freq = min_freq
-        self.max_freq = max_freq
-
-        # Validate parameters
-        if not (0 < min_freq < max_freq <= sample_rate / 2):
-            raise ValueError("Invalid frequency range")
-
-        if num_bars <= 0:
-            raise ValueError("num_bars must be positive")
-
-        # FFT frequency bins
-        self.num_bins = fft_size // 2 + 1
-
-        self.frequencies = (
-            np.arange(self.num_bins) * sample_rate / fft_size
-        )
-
-        # Logarithmic frequency boundaries
-        self.edges = np.geomspace(
-            min_freq,
-            max_freq,
-            num_bars + 1
-        )
-
-        # Assign FFT bins to logarithmic bars
-        self.valid_bins = np.where(
-            (self.frequencies >= min_freq) &
-            (self.frequencies < max_freq)
-        )[0]
-
-        self.bar_indices = (
-            np.searchsorted(
-                self.edges,
-                self.frequencies[self.valid_bins],
-                side='right'
-            ) - 1
-        )
-
-        # Detect bars containing FFT bins
-        self.occupied = (
-            np.bincount(
-                self.bar_indices,
-                minlength=num_bars
-            ) > 0
-        )
-
-        # Precompute interpolation parameters for empty bars
-        self.centres = np.sqrt(
-            self.edges[:-1] * self.edges[1:]
-        )
-
-        self.right = np.searchsorted(
-            self.frequencies,
-            self.centres
-        )
-
-        self.right = np.clip(
-            self.right,
-            1,
-            self.num_bins - 1
-        )
-
-        self.left = self.right - 1
-
-        self.alpha = (
-            (self.centres - self.frequencies[self.left]) /
-            (
-                self.frequencies[self.right] -
-                self.frequencies[self.left]
-            )
-        )
-
-        # Reusable output buffer
-        self.result = np.empty(num_bars, dtype=np.float64)
-
-
-    def get_frequencies(self):
-        return self.centres.copy()
-
-
-    def process(self, fft_magnitude):
-        if len(fft_magnitude) != self.num_bins:
-            raise ValueError(
-                f"Expected {self.num_bins} FFT bins, "
-                f"got {len(fft_magnitude)}"
-            )
-
-        # Reset output values
-        self.result.fill(-np.inf)
-
-        # MAX aggregation
-        np.maximum.at(
-            self.result,
-            self.bar_indices,
-            fft_magnitude[self.valid_bins]
-        )
-
-        # Interpolate empty bars
-        empty = ~self.occupied
-
-        self.result[empty] = (
-            fft_magnitude[self.left[empty]] *
-            (1 - self.alpha[empty]) +
-
-            fft_magnitude[self.right[empty]] *
-            self.alpha[empty]
-        )
-
-        return self.result
-
-
-class CircularBuffer:
-    def __init__(self, size):
-        if size <= 0:
-            raise ValueError("Buffer size must be positive")
-
-        self.size = size
-        self.buffer = np.empty(size, dtype=np.float32)
-
-        self.start = 0
-        self.count = 0
-
-        self.output = np.empty(size, dtype=np.float32)
-
-
-    def append(self, items):
-        items = np.asarray(items, dtype=np.float32)
-
-        if items.ndim != 1:
-            raise ValueError("Input must be a 1D array")
-
-        n = items.size
-
-        if n == 0:
-            return
-
-        if n >= self.size:
-            np.copyto(self.buffer, items[-self.size:])
-            self.start = 0
-            self.count = self.size
-
-            return
-
-        write_idx = (self.start + self.count) % self.size
-        first = min(n, self.size - write_idx)
-        np.copyto(self.buffer[write_idx:write_idx + first], items[:first])
-
-        remaining = n - first
-
-        if remaining > 0:
-            np.copyto(self.buffer[:remaining], items[first:])
-
-        overflow = max(0, self.count + n - self.size)
-
-        self.start = (self.start + overflow) % self.size
-        self.count = min(self.size, self.count + n)
-
-
-    def read_into(self, out=None):
-        if out is None:
-            out = self.output
-
-        else:
-            if out.dtype != np.float32:
-                raise TypeError("Output must have dtype float32")
-
-            if out.ndim != 1 or out.size < self.count:
-                raise ValueError("Output array is too small")
-
-        n = self.count
-        if n == 0:
-            return out[:0]
-
-        first = min(n, self.size - self.start)
-        np.copyto(out[:first], self.buffer[self.start:self.start + first])
-
-        remaining = n - first
-        if remaining > 0:
-            np.copyto(out[first:n], self.buffer[:remaining])
-
-        return out[:n]
-
-
-    def get(self):
-        self.output.fill(0)
-
-        if self.count == 0:
-            return self.output
-
-        data = self.read_into(
-            np.empty(self.count, dtype=np.float32)
-        )
-
-        self.output[-self.count:] = data
-
-        return self.output
-
-
-    def get_last(self, n):
-        if n < 0 or n > self.size:
-            raise ValueError("n must be between 0 and buffer size")
-
-        out = np.zeros(n, dtype=np.float32)
-
-        if n == 0 or self.count == 0:
-            return out
-
-        available = min(n, self.count)
-
-        offset = n - available
-
-        start_idx = (
-            self.start + self.count - available
-        ) % self.size
-
-        first = min(available, self.size - start_idx)
-
-        np.copyto(
-            out[offset:offset + first],
-            self.buffer[start_idx:start_idx + first]
-        )
-
-        remaining = available - first
-
-        if remaining > 0:
-            np.copyto(
-                out[offset + first:],
-                self.buffer[:remaining]
-            )
-
-        return out
-
-
-    def get_first(self, n):
-        if n < 0 or n > self.size:
-            raise ValueError("n must be between 0 and buffer size")
-
-        out = np.zeros(n, dtype=np.float32)
-
-        if n == 0 or self.count == 0:
-            return out
-
-        available = min(n, self.count)
-
-        first = min(available, self.size - self.start)
-
-        np.copyto(
-            out[:first],
-            self.buffer[self.start:self.start + first]
-        )
-
-        remaining = available - first
-
-        if remaining > 0:
-            np.copyto(
-                out[first:available],
-                self.buffer[:remaining]
-            )
-
-        return out
-
-
-class AudioStream:
-    def __init__(self, device=None, n_buff=4096):
-        self.device = device
-        self.max_l = 0
-        self.max_r = 0
-
-        # self.buff = None
-        self.buff_l = CircularBuffer(n_buff)
-        self.buff_r = CircularBuffer(n_buff)
-
-        self.lock = threading.Lock()
-
-
-    def start(self, buffsize=None):
-        self.stream = sd.InputStream(
-            samplerate=44100,
-            channels=2,
-            dtype='float32',
-            blocksize=buffsize,
-            callback=self.audio_callback
-        )
-
-        self.stream.start()
-
-
-    def stop(self):
-        if self.stream is not None:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
-
-
-    def audio_callback(self, indata, frames, time, status):
-        if status:
-            self.status = status
-
-        peaks = np.max(np.abs(indata), axis=0)
-
-        with self.lock:
-            self.max_l = max(self.max_l, peaks[0])
-            self.max_r = max(self.max_r, peaks[1])
-
-            # self.buff = indata
-            self.buff_l.append(indata[:, 0])
-            self.buff_r.append(indata[:, 1])
-
-
-    def get_max(self):
-        temp_l = temp_r = None
-
-        with self.lock:
-            temp_l = self.max_l
-            temp_r = self.max_r
-
-            self.max_l = 0
-            self.max_r = 0
-
-        return temp_l, temp_r
-
-
-    def get_buffer(self):
-        temp_l = temp_r = None
-        with self.lock:
-            temp_l = self.buff_l.get()
-            temp_r = self.buff_r.get()
-
-        return temp_l, temp_r
 
 
 class MeterScale(QtWidgets.QWidget):
@@ -773,12 +344,12 @@ class AudioMonitor:
         # Side Level
         self.level_s, self.bar_s = self.create_level_meter("S")
 
-        scale = MeterScale(left_offset=25, min_db=INT16_FLOOR_DB)
+        scale = MeterScale(left_offset=25, min_db=al.INT16_FLOOR_DB)
 
         level_layout.addWidget(self.level_l)
         level_layout.addWidget(self.level_r)
-        level_layout.addWidget(self.level_m)
-        level_layout.addWidget(self.level_s)
+        # level_layout.addWidget(self.level_m)
+        # level_layout.addWidget(self.level_s)
         level_layout.addWidget(scale)
 
         main_layout.addWidget(level_container)
@@ -869,19 +440,16 @@ class AudioMonitor:
 
 
     def update_spectrum(self, freq, audio_l, audio_r):
-        # self.curve_sl.setData(freq_l, audio_l)
-        # self.curve_sr.setData(freq_r, audio_r)
-
         self.curve_sl.setData(freq, audio_l)
         self.curve_sr.setData(freq, audio_r)
 
 
     def update_bar(self, peak_l, peak_r):
-        db_l = get_db(peak_l, INT16_FLOOR)
-        db_r = get_db(peak_r, INT16_FLOOR)
+        db_l = al.get_db(peak_l, al.INT16_FLOOR)
+        db_r = al.get_db(peak_r, al.INT16_FLOOR)
 
-        val_l = mapping(db_l, INT16_FLOOR_DB, 0, 1000, 0)
-        val_r = mapping(db_r, INT16_FLOOR_DB, 0, 1000, 0)
+        val_l = al.mapping(db_l, al.INT16_FLOOR_DB, 0, 1000, 0)
+        val_r = al.mapping(db_r, al.INT16_FLOOR_DB, 0, 1000, 0)
 
         val_l = int(round(val_l))
         val_r = int(round(val_r))
@@ -894,11 +462,11 @@ class AudioMonitor:
 
 
     def update_mid_side(self, mid, side):
-        db_m = get_db(mid, INT16_FLOOR)
-        db_s = get_db(side, INT16_FLOOR)
+        db_m = al.get_db(mid, al.INT16_FLOOR)
+        db_s = al.get_db(side, al.INT16_FLOOR)
 
-        val_m = mapping(db_m, INT16_FLOOR_DB, 0, 1000, 0)
-        val_s = mapping(db_s, INT16_FLOOR_DB, 0, 1000, 0)
+        val_m = al.mapping(db_m, al.INT16_FLOOR_DB, 0, 1000, 0)
+        val_s = al.mapping(db_s, al.INT16_FLOOR_DB, 0, 1000, 0)
 
         val_m = int(round(val_m))
         val_s = int(round(val_s))
@@ -920,27 +488,13 @@ def main():
     t_wave = np.arange(n_wave) / fs
     freq = np.fft.rfftfreq(n=n_fft, d=1/fs)
 
-    pink_compensated = get_pink_compensated(freq)
+    pink_compensate = ft.get_pink_compensated(freq)
 
-    audio = AudioStream(n_buff=n_fft)
+    audio = cp.AudioStream(n_buff=n_fft)
     monitor = AudioMonitor()
-    binner = LogFrequencyBinner(fs, n_fft, 128, 20, 20000)
-    f_plot = binner.get_frequencies()
+    window = ft.Window("rectangular", n_fft=n_fft)
 
     audio.start()
-
-    WINDOWS = {
-        'rectangular': np.ones(n_fft),
-        'hann': np.hanning(n_fft),
-        'hamming': np.hamming(n_fft),
-        'blackman': np.blackman(n_fft)
-    }
-
-    # Precalculate coherent gain
-    WINDOW_GAINS = {
-        name: np.mean(window)
-        for name, window in WINDOWS.items()
-    }
 
     def update_plot():
         audio_buff = audio.get_buffer()
@@ -948,34 +502,26 @@ def main():
         if audio_buff is None:
             return
 
-        win = WINDOWS['rectangular']
-        cg = WINDOW_GAINS['rectangular']
+        win = window.get_window()
+        cg = window.get_cg()
 
         left = audio_buff[0]
         right = audio_buff[1]
         max_l, max_r = audio.get_max()
-        mid, side = get_mid_side(left[-1024:], right[-1024:])
 
-        mid = np.max(mid)
-        side = np.max(side)
+        mag_l = ft.get_fft(left, win, cg, n_fft=n_fft)
+        mag_r = ft.get_fft(right, win, cg, n_fft=n_fft)
 
-        mag_l = get_fft(left, fs, win, cg, n_fft=n_fft)
-        mag_r = get_fft(right, fs, win, cg, n_fft=n_fft)
+        mag_l = al.get_db(mag_l, 1e-10)
+        mag_r = al.get_db(mag_r, 1e-10)
 
-        mag_l = get_db(mag_l, 1e-10)
-        mag_r = get_db(mag_r, 1e-10)
-
-        mag_l = compensate_pink(mag_l, pink_compensated, floor=-100)
-        mag_r = compensate_pink(mag_r, pink_compensated, floor=-100)
-
-        # spectrum_l = binner.process(mag_l).copy()
-        # spectrum_r = binner.process(mag_r).copy()
+        mag_l = ft.compensate_pink(mag_l, pink_compensate, floor=-100)
+        mag_r = ft.compensate_pink(mag_r, pink_compensate, floor=-100)
 
         monitor.update_waveform(t_wave, left[-n_wave:][::-1], right[-n_wave:][::-1])
         monitor.update_spectrum(freq, mag_l, mag_r)
         monitor.update_bar(max_l, max_r)
-        monitor.update_mid_side(mid, side)
-        
+
 
     timer = QtCore.QTimer()
     timer.timeout.connect(update_plot)
