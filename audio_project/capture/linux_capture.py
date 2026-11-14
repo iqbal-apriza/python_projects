@@ -16,10 +16,20 @@ class AudioStream:
 
         self.lock = threading.Lock()
 
+        self.device_info = sd.query_devices(
+            device=device,
+            kind='input'
+        )
+
+        self.sample_rate = int(self.device_info['default_samplerate'])
+        self.channels = int(self.device_info['max_input_channels'])
+        self.device_name = self.device_info['name']
+        self.device_index = self.device_info['index']
+
 
     def start(self, buffsize=None):
         self.stream = sd.InputStream(
-            samplerate=44100,
+            samplerate=self.sample_rate,
             channels=2,
             dtype='float32',
             blocksize=buffsize,
