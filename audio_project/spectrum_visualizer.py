@@ -37,10 +37,62 @@ def fade_out(target, display, alpha=0.9):
     return display
 
 
+def frequency_to_position(freq, f_min=20, f_max=20000):
+    return np.log10(freq / f_min) / np.log10(f_max / f_min)
+
+
+def position_to_frequency(position, f_min=20, f_max=20000):
+    return f_min * (f_max / f_min) ** position
+
+
+def draw_centered_text(img, text, position,
+                       font=cv2.FONT_HERSHEY_SIMPLEX, font_scale=0.5,
+                       color=(255, 255, 255), thickness=1):
+    (text_width, text_height), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+
+    x = int(position[0] - text_width / 2)
+    y = int(position[1])
+
+    cv2.putText(img, text,
+                (x, y), font, font_scale,
+                color, thickness)
+
+
+def create_axis(axis_buff):
+    height, width = axis_buff.shape
+    axis_pos = 3
+
+    ticks = [
+        (20, "20"), (30, "30"), (50, "50"), (100, "100"), (200, "200"), (300, "300"),
+        (500, "500"), (1000, "1k"), (2000, "2k"), (3000, "3k"), (5000, "5k"), (7000, "7k"), 
+        (10000, "10k"), (16000, "16k"), (20000, "20k")
+    ]
+
+    cv2.line(axis_buff,
+             (0, axis_pos), (width-1, axis_pos),
+             (255, 255, 255), 1)
+
+    for t in ticks:
+        pos = frequency_to_position(t[0])
+        pixel_pos = int(pos * (width-1))
+
+        if pixel_pos == 0 or pixel_pos == width-1:
+            continue
+
+        cv2.line(axis_buff,
+                 (pixel_pos, axis_pos), (pixel_pos, axis_pos + 5),
+                 (255, 255, 255), 1)
+
+        draw_centered_text(axis_buff, str(t[1]), 
+                           (pixel_pos, axis_pos + 15),
+                           font_scale=0.4)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Audio spectrum visualization")
     ap.add_argument("--dev-idx", type=int, help="Device index to use")
     ap.add_argument("--n-fft", type=int, default=4096, help="Buffer size for fft")
+    ap.add_argument("--show-freq", action="store_true", help="Show frequency axis")
 
     args = ap.parse_args()
 
@@ -52,6 +104,10 @@ def main():
 
     gap = 10
     frame_h = (height - gap) // 2
+
+    if args.show_freq:
+        axis_height = 20
+        height += axis_height
 
     audio = cp.AudioStream(device=dev, n_buff=n_fft)
 
@@ -80,6 +136,15 @@ def main():
 
     output_frame = np.zeros((height, width), dtype=np.uint8)
 
+    frame_l_pos = [0, frame_h]
+    frame_r_pos = [frame_h + gap, 2 * frame_h + gap]
+
+    if args.show_freq:
+        axis_frame = np.zeros((axis_height, width), dtype=np.uint8)
+
+        create_axis(axis_frame)
+        output_frame[2 * frame_h + gap:] = axis_frame
+
     while True:
         t0 = time.perf_counter()
         audio_l, audio_r = audio.get_buffer()
@@ -105,8 +170,8 @@ def main():
         fade_out(frame_l, display_l, alpha=0.8)
         fade_out(frame_r, display_r, alpha=0.8)
 
-        output_frame[:frame_h] = display_l
-        output_frame[frame_h + gap:] = display_r
+        output_frame[frame_l_pos[0] : frame_l_pos[1]] = display_l
+        output_frame[frame_r_pos[0] : frame_r_pos[1]] = display_r
 
         cv2.imshow("Spectrum Visualiser", output_frame)
 
