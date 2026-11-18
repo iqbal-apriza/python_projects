@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+import time
 import sys
 
 import argparse
@@ -80,6 +81,7 @@ def main():
     output_frame = np.zeros((height, width), dtype=np.uint8)
 
     while True:
+        t0 = time.perf_counter()
         audio_l, audio_r = audio.get_buffer()
 
         win = window.get_window()
@@ -107,6 +109,9 @@ def main():
         output_frame[frame_h + gap:] = display_r
 
         cv2.imshow("Spectrum Visualiser", output_frame)
+
+        time_exec = (time.perf_counter() - t0) * 1000
+        # print(f"Time execution: {time_exec}")
 
         key = cv2.waitKey(41) & 0xFF
         if key == ord('q') or key == 27:
