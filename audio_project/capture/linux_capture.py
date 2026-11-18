@@ -6,13 +6,16 @@ from processing import audio_lib as al
 
 
 class AudioStream:
-    def __init__(self, device=None, n_buff=4096):
+    def __init__(self, device=None, n_buff=None):
         self.device = device
         self.max_l = 0
         self.max_r = 0
 
-        self.buff_l = al.CircularBuffer(n_buff)
-        self.buff_r = al.CircularBuffer(n_buff)
+        self.buff_l = self.buff_r = None
+
+        if n_buff is not None:
+            self.buff_l = al.CircularBuffer(n_buff)
+            self.buff_r = al.CircularBuffer(n_buff)
 
         self.lock = threading.Lock()
 
@@ -27,7 +30,15 @@ class AudioStream:
         self.device_index = self.device_info['index']
 
 
+    def set_buff_len(self, n_buff):
+        self.buff_l = al.CircularBuffer(n_buff)
+        self.buff_r = al.CircularBuffer(n_buff)
+
+
     def start(self, buffsize=None):
+        # if self.buff_l is None or self.buff_r is None:
+        #     raise ValueError("Uninisialized buffer. Please initialize buffer first")
+
         self.stream = sd.InputStream(
             samplerate=self.sample_rate,
             channels=2,
@@ -40,10 +51,15 @@ class AudioStream:
 
 
     def stop(self):
-        if self.stream is not None:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
+        if not hasattr(self, "stream"):
+            return
+
+        if self.stream is None:
+            return
+
+        self.stream.stop()
+        self.stream.close()
+        self.stream = None
 
 
     def audio_callback(self, indata, frames, time, status):
@@ -56,6 +72,9 @@ class AudioStream:
             self.max_l = max(self.max_l, peaks[0])
             self.max_r = max(self.max_r, peaks[1])
 
+            if self.buff_l is None or self.buff_r is None:
+                return
+            
             self.buff_l.append(indata[:, 0])
             self.buff_r.append(indata[:, 1])
 
@@ -74,6 +93,9 @@ class AudioStream:
 
 
     def get_buffer(self):
+        if self.buff_l is None or self.buff_r is None:
+            raise ValueError("Uninisialized buffer. Please initialize buffer first")
+
         temp_l = temp_r = None
         with self.lock:
             temp_l = self.buff_l.get()
