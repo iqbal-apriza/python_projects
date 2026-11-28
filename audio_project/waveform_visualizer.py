@@ -122,7 +122,7 @@ def main():
         time_exec = (time.perf_counter() - t0) * 1000
         # print(f"Time execution: {time_exec}")
 
-        key = cv2.waitKey(33) & 0xFF
+        key = cv2.waitKey(time_capture) & 0xFF
         if key == ord('q') or key == 27:
             break
 
