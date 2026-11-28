@@ -24,10 +24,18 @@ class AudioStream:
             kind='input'
         )
 
-        self.sample_rate = int(self.device_info['default_samplerate'])
-        self.channels = int(self.device_info['max_input_channels'])
-        self.device_name = self.device_info['name']
-        self.device_index = self.device_info['index']
+        self.__get_device_metadata()
+
+
+    def list_device(self):
+        print(sd.query_devices())
+
+
+    def set_device(self, device_idx):
+        self.device = device_idx
+        self.device_info = sd.query_devices(device_idx)
+
+        self.__get_device_metadata()
 
 
     def set_buff_len(self, n_buff):
@@ -40,6 +48,7 @@ class AudioStream:
         #     raise ValueError("Uninisialized buffer. Please initialize buffer first")
 
         self.stream = sd.InputStream(
+            device=self.device,
             samplerate=self.sample_rate,
             channels=2,
             dtype='float32',
@@ -102,3 +111,10 @@ class AudioStream:
             temp_r = self.buff_r.get()
 
         return temp_l, temp_r
+
+
+    def __get_device_metadata(self):
+        self.sample_rate = int(self.device_info['default_samplerate'])
+        self.channels = int(self.device_info['max_input_channels'])
+        self.device_name = self.device_info['name']
+        self.device_index = self.device_info['index']
