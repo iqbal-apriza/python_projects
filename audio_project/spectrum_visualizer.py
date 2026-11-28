@@ -15,11 +15,40 @@ elif sys.platform == "linux":
     from capture import linux_capture as cp
 
 
+LOG_F_TICKS = [
+    (20, "20"), (30, "30"), (50, "50"), (100, "100"), (200, "200"), (300, "300"),
+    (500, "500"), (1000, "1k"), (2000, "2k"), (3000, "3k"), (5000, "5k"), (7000, "7k"), 
+    (10000, "10k"), (16000, "16k"), (20000, "20k")
+]
+
+MEL_F_TICKS = [
+    (20, "20"), (60, "60"), (200, "200"), (500, "500"), (1000, "1k"), (1500, "1.5k"),
+    (2000, "2k"), (3000, "3k"), (4000, "4k"), (5000, "5k"), (7000, "7k"), 
+    (10000, "10k"), (13000, "13k"), (16000, "16k"), (20000, "20k")
+]
+
+FREQ_SCALE_ARGS = [
+    "log", "mel"
+]
+
+MAGNITUDE_SCALE_ARGS = [
+    "decibel", "linear"
+]
+
+
+tick_freq = {
+    "log" : LOG_F_TICKS,
+    "mel" : MEL_F_TICKS
+}
+
+
 def fill_frame(spectrum, min_val, max_val, frame_buff, rows):
     height, width = frame_buff.shape
 
     if spectrum.shape[0] != width:
-        raise ValueError("Frame columns must match the spectrum size")
+        raise ValueError("Frame columns must match the spectrum size\n"
+                         f"Frame columns : {width}\n"
+                         f"Spectrum size : {spectrum.shape[0]}")
 
     bar_val = al.mapping(spectrum, min_val, max_val, 0, height, clip=True)
     bar_val = np.round(bar_val).astype(int)
@@ -37,14 +66,6 @@ def fade_out(target, display, alpha=0.9):
     return display
 
 
-def frequency_to_position(freq, f_min=20, f_max=20000):
-    return np.log10(freq / f_min) / np.log10(f_max / f_min)
-
-
-def position_to_frequency(position, f_min=20, f_max=20000):
-    return f_min * (f_max / f_min) ** position
-
-
 def draw_centered_text(img, text, position,
                        font=cv2.FONT_HERSHEY_SIMPLEX, font_scale=0.5,
                        color=(255, 255, 255), thickness=1):
@@ -58,22 +79,16 @@ def draw_centered_text(img, text, position,
                 color, thickness)
 
 
-def create_axis(axis_buff):
+def create_axis(axis_buff, binner, ticks):
     height, width = axis_buff.shape
     axis_pos = 3
 
-    ticks = [
-        (20, "20"), (30, "30"), (50, "50"), (100, "100"), (200, "200"), (300, "300"),
-        (500, "500"), (1000, "1k"), (2000, "2k"), (3000, "3k"), (5000, "5k"), (7000, "7k"), 
-        (10000, "10k"), (16000, "16k"), (20000, "20k")
-    ]
-
-    cv2.line(axis_buff,
-             (0, axis_pos), (width-1, axis_pos),
-             (255, 255, 255), 1)
+    # cv2.line(axis_buff,
+    #          (0, axis_pos), (width-1, axis_pos),
+    #          (255, 255, 255), 1)
 
     for t in ticks:
-        pos = frequency_to_position(t[0])
+        pos = binner.get_freq_position(t[0])
         pixel_pos = int(pos * (width-1))
 
         if pixel_pos == 0 or pixel_pos == width-1:
@@ -92,9 +107,17 @@ def main():
     ap = argparse.ArgumentParser(description="Audio spectrum visualization")
     ap.add_argument("--dev-idx", type=int, help="Device index to use")
     ap.add_argument("--n-fft", type=int, default=4096, help="Buffer size for fft")
+    ap.add_argument("--freq-scale", type=str, default="log", help=f"Frequency axis scale. Available scale: {FREQ_SCALE_ARGS}")
+    ap.add_argument("--mag-scale", type=str, default="decibel", help=f"Magnitude axis scale. Available scale: {MAGNITUDE_SCALE_ARGS}")
     ap.add_argument("--show-freq", action="store_true", help="Show frequency axis")
 
     args = ap.parse_args()
+
+    if args.freq_scale not in FREQ_SCALE_ARGS:
+        ap.error(f"Unknown scale {args.freq_scale}. Available scale {FREQ_SCALE_ARGS}")
+
+    if args.mag_scale not in MAGNITUDE_SCALE_ARGS:
+        ap.error(f"Unknown scale {args.mag_scale}. Available scale {MAGNITUDE_SCALE_ARGS}")
 
     n_fft = args.n_fft
     dev = args.dev_idx
@@ -115,9 +138,15 @@ def main():
 
     freq = np.fft.rfftfreq(n=n_fft, d=1/fs)
     pink_compensated = ft.get_pink_compensated(freq)
+    pink_compensated_lin = ft.get_pink_compensated_linear(freq)
 
     window = ft.Window("rectangular", n_fft=n_fft)
-    binner = ft.LogFrequencyBinner(fs, n_fft, width, 20, 20000)
+
+    if args.freq_scale == "log":
+        binner = ft.LogFrequencyBinner(fs, n_fft, width, 20, 20000)
+
+    if args.freq_scale == "mel":
+        binner = ft.MelFrequencyBinner(fs, n_fft, width, 20, 20000)
 
     cv2.namedWindow(
         "Spectrum Visualiser",
@@ -142,7 +171,7 @@ def main():
     if args.show_freq:
         axis_frame = np.zeros((axis_height, width), dtype=np.uint8)
 
-        create_axis(axis_frame)
+        create_axis(axis_frame, binner, tick_freq[args.freq_scale])
         output_frame[2 * frame_h + gap:] = axis_frame
 
     while True:
@@ -155,17 +184,28 @@ def main():
         mag_l = ft.get_fft(sample=audio_l, window=win, cg=cg, n_fft=n_fft)
         mag_r = ft.get_fft(sample=audio_r, window=win, cg=cg, n_fft=n_fft)
 
-        mag_l = al.get_db(mag_l, 1e-10)
-        mag_r = al.get_db(mag_r, 1e-10) 
+        if args.mag_scale == "decibel":
+            mag_l = al.get_db(mag_l, 1e-10)
+            mag_r = al.get_db(mag_r, 1e-10) 
 
-        mag_l = ft.compensate_pink(mag_l, pink_compensated, floor=-60)
-        mag_r = ft.compensate_pink(mag_r, pink_compensated, floor=-60)
+            mag_l = ft.compensate_pink(mag_l, pink_compensated, floor=-60)
+            mag_r = ft.compensate_pink(mag_r, pink_compensated, floor=-60)
 
-        mag_l = binner.process(mag_l).copy()
-        mag_r = binner.process(mag_r).copy()
-        
-        fill_frame(mag_l, -60, -25, frame_l, rows)
-        fill_frame(mag_r, -60, -25, frame_r, rows)
+            mag_l = binner.process(mag_l).copy()
+            mag_r = binner.process(mag_r).copy()
+
+            fill_frame(mag_l, -60, -25, frame_l, rows)
+            fill_frame(mag_r, -60, -25, frame_r, rows)
+
+        if args.mag_scale == "linear":
+            mag_l = ft.compensate_pink_linear(mag_l, pink_compensated_lin)
+            mag_r = ft.compensate_pink_linear(mag_r, pink_compensated_lin)
+
+            mag_l = binner.process(mag_l).copy()
+            mag_r = binner.process(mag_r).copy()
+            
+            fill_frame(mag_l, 0, 0.03, frame_l, rows)
+            fill_frame(mag_r, 0, 0.03, frame_r, rows)
 
         fade_out(frame_l, display_l, alpha=0.8)
         fade_out(frame_r, display_r, alpha=0.8)
