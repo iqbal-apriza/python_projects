@@ -22,10 +22,21 @@ class AudioStream:
         else:
             self.device_info = self.p.get_device_info_by_index(self.device)
 
-        self.sample_rate = int(self.device_info['defaultSampleRate'])
-        self.channels = int(self.device_info['maxInputChannels'])
-        self.device_name = self.device_info['name']
-        self.device_index = self.device_info['index']
+        self.__get_device_metadata()
+
+
+    def list_device(self):
+        for i in range(self.p.get_device_count()):
+            info = self.p.get_device_info_by_index(i)
+
+            print(f"[{i}]\t{info['name']}")
+
+
+    def set_device(self, device_idx):
+        self.device = device_idx
+        self.device_info = self.p.get_device_info_by_index(device_idx)
+
+        self.__get_device_metadata()
 
 
     def start(self):
@@ -85,3 +96,15 @@ class AudioStream:
             temp_r = self.buff_r.get()
 
         return temp_l, temp_r
+
+
+    def __get_device_metadata(self):
+        self.sample_rate = int(self.device_info['defaultSampleRate'])
+        self.channels = int(self.device_info['maxInputChannels'])
+        self.device_name = self.device_info['name']
+        self.device_index = self.device_info['index']
+
+
+if __name__ == "__main__":
+    audio = AudioStream()
+    audio.set_device(10)
