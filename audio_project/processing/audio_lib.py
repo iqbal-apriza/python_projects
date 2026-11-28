@@ -16,8 +16,19 @@ def mapping(x, in_min, in_max, out_min, out_max, clip=False):
     return res
 
 
+def mapping_coeff(in_min, in_max, out_min, out_max):
+    factor = (out_max - out_min) / (in_max - in_min)
+    offset = out_min - in_min * factor
+
+    return factor, offset
+
+
 def get_db(val, floor):
     return 20 * np.log10(np.maximum(val, floor))
+
+
+def get_inverse_db(val):
+    return 10 ** (val / 20)
 
 
 def get_mid_side(audio_l, audio_r):
@@ -28,6 +39,14 @@ def get_mid_side(audio_l, audio_r):
     side = (audio_l - audio_r) / 2
 
     return mid, side
+
+
+def get_rms(audio):
+    if audio.ndim != 1:
+        raise ValueError("Array dimension must be 1 dimension")
+
+    audio_squared = audio ** 2
+    return np.sqrt(np.sum(audio_squared) / audio.shape[0])
 
 
 class CircularBuffer:
